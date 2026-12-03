@@ -19,6 +19,12 @@ NETWORK_TIMEOUT=60
 INSTALL_TIMEOUT=900
 MAX_BASHRC_BACKUPS=5
 CHEATSHEET_FILE="command_cheatsheet.txt"
+# ---- fleet provisioning ----
+PAYLOAD=""                      # set to the script's own directory at runtime
+WITH_HERMES_GATE=false          # opt-in: install the dormant agent gate
+HERMES_GATE_EXEMPT="${HERMES_GATE_EXEMPT:-192.168.0.60}"
+CHECK_ONLY=false
+PROVISION_STAMP="/etc/provision-version"
 
 # ANSI colors for the generated command cheatsheet. NO_COLOR disables them.
 if [ -n "${NO_COLOR:-}" ]; then
@@ -963,6 +969,136 @@ generate_cheatsheet() {
     return 0
 }
 
+# ---- fleet provisioning helpers ----
+
+base_apps() {
+    case "$PKG_MANAGER" in
+        apt|dnf) printf '%s\n' nano git curl wget htop tmux fd-find zoxide duf tree neomutt bat eza ;;
+        *)       printf '%s\n' nano git curl wget htop tmux fd zoxide duf tree neomutt bat eza ;;
+    esac
+}
+
+guard_excluded() {
+    local why=""
+    if [ -d /etc/pve ] || command -v pveversion >/dev/null 2>&1; then
+        why="a Proxmox node"
+    elif dpkg -l proxmox-backup-server 2>/dev/null | grep -q '^ii'; then
+        why="Proxmox Backup Server"
+    elif [ -d /boot/config/plugins ]; then
+        why="Unraid"
+    fi
+    if [ -n "$why" ]; then
+        echo "REFUSED: this host looks like $why." >&2
+        echo "Fleet provisioning does not target that class of host. No changes made." >&2
+        exit 2
+    fi
+}
+
+resolve_payload() {
+    PAYLOAD="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    [ -d "$PAYLOAD" ] || { echo "Error: payload directory not found: $PAYLOAD" >&2; exit 2; }
+}
+
+stamp_value() {
+    sed -n "s/^$1=//p" "${2:-$PROVISION_STAMP}" 2>/dev/null | head -1
+}
+
+install_hermes_gate() {
+    local src="$PAYLOAD/tools/hermes-gate" want have
+    if [ ! -f "$src" ]; then
+        record_failure "hermes-gate" "payload missing tools/hermes-gate"
+        return 1
+    fi
+    want=$(sha256sum "$src" | awk '{print $1}')
+    have=$(sha256sum /usr/local/sbin/hermes-gate 2>/dev/null | awk '{print $1}')
+    if [ "$want" = "$have" ]; then
+        log "✓ hermes-gate already at ${want:0:12}"
+    elif [ "$DRY_RUN" = true ]; then
+        echo "[DRY RUN] Would install hermes-gate ${want:0:12} to /usr/local/sbin"
+    else
+        if ! install -m 750 -o root -g root "$src" /usr/local/sbin/hermes-gate; then
+            record_failure "hermes-gate" "copy to /usr/local/sbin failed"
+            return 1
+        fi
+        log "✓ installed hermes-gate ${want:0:12}"
+    fi
+    [ "$DRY_RUN" = true ] && return 0
+    if /usr/local/sbin/hermes-gate install --exempt-source "$HERMES_GATE_EXEMPT" >/dev/null 2>&1; then
+        log "✓ hermes-gate configured (exempt source: $HERMES_GATE_EXEMPT)"
+        return 0
+    fi
+    record_failure "hermes-gate" "gate install subcommand failed"
+    return 1
+}
+
+write_provision_stamp() {
+    local payload_sha hg_sha
+    payload_sha=$(stamp_value payload "$PAYLOAD/VERSION")
+    [ -n "$payload_sha" ] || payload_sha=$(git -C "$PAYLOAD" rev-parse --short HEAD 2>/dev/null || echo unknown)
+    hg_sha=$(sha256sum "$PAYLOAD/tools/hermes-gate" 2>/dev/null | awk '{print $1}')
+    if [ "$DRY_RUN" = true ]; then
+        echo "[DRY RUN] Would write $PROVISION_STAMP (payload=${payload_sha:0:12})"
+        return 0
+    fi
+    {
+        printf 'payload=%s\n' "$payload_sha"
+        printf 'hermes_gate=%s\n' "${hg_sha:-absent}"
+        printf 'applied=%s\n' "$(date -u +%FT%TZ)"
+        printf 'host=%s\n' "$(hostname)"
+    } > "$PROVISION_STAMP"
+    log "✓ wrote $PROVISION_STAMP (payload=${payload_sha:0:12})"
+}
+
+check_drift() {
+    local drift=0 want have
+    local missing=()
+    echo "provision check: $(hostname)"
+
+    want=$(stamp_value payload "$PAYLOAD/VERSION")
+    have=$(stamp_value payload)
+    if [ -n "$want" ] && [ "$want" != "$have" ]; then
+        printf '  %-14s DRIFT  have=%s want=%s\n' payload "${have:-none}" "$want"; drift=1
+    else
+        printf '  %-14s ok\n' payload
+    fi
+
+    while IFS= read -r app; do
+        is_installed "$app" || missing+=("$app")
+    done < <(base_apps)
+    if [ "${#missing[@]}" -eq 0 ]; then
+        printf '  %-14s ok\n' packages
+    else
+        printf '  %-14s DRIFT  missing: %s\n' packages "${missing[*]}"; drift=1
+    fi
+
+    if [ -f "$PAYLOAD/bashrc" ] && resolve_target_account 2>/dev/null; then
+        if cmp -s "$PAYLOAD/bashrc" "$TARGET_HOME/.bashrc"; then
+            printf '  %-14s ok\n' bashrc
+        else
+            printf '  %-14s DRIFT\n' bashrc; drift=1
+        fi
+    fi
+
+    if [ -f "$PAYLOAD/tools/hermes-gate" ]; then
+        want=$(sha256sum "$PAYLOAD/tools/hermes-gate" | awk '{print $1}')
+        have=$(sha256sum /usr/local/sbin/hermes-gate 2>/dev/null | awk '{print $1}')
+        if [ "$want" = "$have" ]; then
+            printf '  %-14s ok (%s)\n' hermes-gate "${want:0:12}"
+        else
+            printf '  %-14s DRIFT  have=%s want=%s\n' hermes-gate "${have:0:12}" "${want:0:12}"; drift=1
+        fi
+        have=$(/usr/local/sbin/hermes-gate status 2>/dev/null | awk '$1=="ro"{print $2}')
+        case "$have" in
+            closed) printf '  %-14s ok (closed)\n' gate ;;
+            "")     printf '  %-14s absent\n' gate; drift=1 ;;
+            *)      printf '  %-14s OPEN — agent access is live\n' gate; drift=1 ;;
+        esac
+    fi
+
+    if [ "$drift" -eq 0 ]; then echo "result: converged"; else echo "result: drift"; fi
+    return "$drift"
+}
+
 usage() {
     cat <<'EOF'
 Usage: install_base_apps.sh [OPTIONS]
@@ -973,6 +1109,13 @@ Options:
   -n, --dry-run          Show what would be done without changing the system
   -y, --yes              Apply the bundled .bashrc without prompting
       --ignore-failures  Exit 0 even if some installations fail
+      --check            Report drift for every managed item, change nothing,
+                         exit 1 if not converged
+      --with-hermes-gate Install/refresh the dormant agent gate from
+                         ./tools/hermes-gate in this payload
+      --exempt-source IP Exempt this source from sshd per-source penalties
+                         (default 192.168.0.60)
+      --version          Print the applied provision stamp and exit
   -h, --help             Show this help and exit
 EOF
 }
@@ -990,6 +1133,26 @@ while [ $# -gt 0 ]; do
             ;;
         --ignore-failures)
             IGNORE_FAILURES=true
+            ;;
+        --check)
+            CHECK_ONLY=true
+            ;;
+        --with-hermes-gate)
+            WITH_HERMES_GATE=true
+            ;;
+        --exempt-source)
+            shift
+            [ $# -gt 0 ] || { echo "Error: --exempt-source requires a value" >&2; exit 2; }
+            HERMES_GATE_EXEMPT="$1"
+            ;;
+        --exempt-source=*)
+            HERMES_GATE_EXEMPT="${1#*=}"
+            ;;
+        --version)
+            if [ -f "$PROVISION_STAMP" ]; then cat "$PROVISION_STAMP"; else
+                echo "No provision stamp on this host ($PROVISION_STAMP)." >&2; exit 1
+            fi
+            exit 0
             ;;
         --help|-h)
             usage
@@ -1018,9 +1181,18 @@ if [ "$DRY_RUN" = true ]; then
 fi
 
 # Check Root
-if [ "$DRY_RUN" = false ] && [ "$(id -u)" -ne 0 ]; then
+if [ "$DRY_RUN" = false ] && [ "$CHECK_ONLY" = false ] && [ "$(id -u)" -ne 0 ]; then
   echo "This script must be run as root. Please use sudo." >&2
   exit 1
+fi
+
+guard_excluded
+resolve_payload
+
+if [ "$CHECK_ONLY" = true ]; then
+    detect_package_manager
+    check_drift
+    exit $?
 fi
 
 acquire_lock
@@ -1037,14 +1209,7 @@ if ! update_package_lists; then
 fi
 
 # Define apps list based on manager
-case "$PKG_MANAGER" in
-    apt|dnf)
-        apps=("nano" "git" "curl" "wget" "htop" "tmux" "fd-find" "zoxide" "duf" "tree" "neomutt" "bat" "eza")
-        ;;
-    *)
-        apps=("nano" "git" "curl" "wget" "htop" "tmux" "fd" "zoxide" "duf" "tree" "neomutt" "bat" "eza")
-        ;;
-esac
+mapfile -t apps < <(base_apps)
 
 # Install Standard Apps
 for app in "${apps[@]}"; do
@@ -1062,6 +1227,11 @@ print_summary
 exit_code=0
 install_bashrc || exit_code=1
 generate_cheatsheet || exit_code=1
+
+if [ "$WITH_HERMES_GATE" = true ]; then
+    install_hermes_gate || exit_code=1
+fi
+write_provision_stamp || exit_code=1
 
 if [ ${#failed_apps[@]} -gt 0 ]; then
     if [ "$IGNORE_FAILURES" = true ]; then
