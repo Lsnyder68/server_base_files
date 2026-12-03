@@ -220,7 +220,10 @@ The payload is flat and *is* the directory the installer runs from, because the 
 ./fleet-apply.sh --apply --canary 224    # one container first
 ./fleet-apply.sh --apply --only 224,130
 ./fleet-apply.sh --apply --with-hermes-gate --exempt 192.168.0.60
+./fleet-apply.sh --apply --quiet          # one line per host, no streaming
 ```
+
+By default each container's output streams to the terminal as it runs, prefixed with `|`, and the same text is captured into the report when a host fails. `--quiet` suppresses the stream and prints one line per host. Set `REPORT_DIR` when `/root` is not writable.
 
 `--apply` passes `--yes` to the installer. Without it the installer sees no tty and silently skips `.bashrc`, producing a run that looks successful and changes nothing. A per-host report is written to `/root/provision-report-<timestamp>.txt`; stopped containers are reported as `SKIPPED`.
 
