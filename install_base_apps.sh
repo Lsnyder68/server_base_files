@@ -1054,12 +1054,17 @@ check_drift() {
     local missing=()
     echo "provision check: $(hostname)"
 
+    # Same resolution order as write_provision_stamp, so a standalone git
+    # checkout can be checked as well as an assembled payload.
     want=$(stamp_value payload "$PAYLOAD/VERSION")
+    [ -n "$want" ] || want=$(git -C "$PAYLOAD" rev-parse --short HEAD 2>/dev/null || true)
     have=$(stamp_value payload)
-    if [ -n "$want" ] && [ "$want" != "$have" ]; then
+    if [ -z "$want" ]; then
+        printf '  %-14s unknown  no VERSION file, not a git checkout\n' payload; drift=1
+    elif [ "$want" != "$have" ]; then
         printf '  %-14s DRIFT  have=%s want=%s\n' payload "${have:-none}" "$want"; drift=1
     else
-        printf '  %-14s ok\n' payload
+        printf '  %-14s ok (%s)\n' payload "$want"
     fi
 
     while IFS= read -r app; do
