@@ -1,7 +1,28 @@
-# Script Documentation: `install_base_apps.sh`
+# Documentation: `install_base_apps.sh` and fleet provisioning
 
 ## Overview
 This bash script is designed to automate the installation of a set of base applications on Linux systems. It supports systems using `apt` (Debian/Ubuntu), `apk` (Alpine), `dnf` (Fedora/RHEL), `pacman` (Arch Linux), and `zypper` (openSUSE). The script ensures necessary tools are available, handles installation errors gracefully, and provides a summary of actions taken.
+
+## Where to run this
+
+Three places, and they are not interchangeable.
+
+| where you are | command | what it does |
+|---|---|---|
+| **Proxmox node** | `./update-fleet.sh` | pull, rebuild the payload, report who is behind. **Start here.** |
+| **Proxmox node** | `./update-fleet.sh --apply` | converge the hosts that are behind |
+| **Proxmox node** | `./fleet-apply.sh --check` | raw drift report across running containers |
+| **Proxmox node** | `./sync-provision.sh` | rebuild the payload, nothing else |
+| **inside a container** | `/opt/provision/install_base_apps.sh --check` | verify or repair that one host |
+| **any Debian host, no node** | `bash install_base_apps.sh --yes` | standalone install |
+
+**The rule: provisioning runs on the node; the installer runs on the server.** `fleet-apply.sh` copies the payload into the container and executes it there, so the installer always runs locally on its own host — the node only moves it and watches the output.
+
+Three consequences worth knowing before you start:
+
+- **Guests hold no git, no `gh`, and no token.** Only the node clones the private repo. A container cannot update itself.
+- **`/opt/provision` in a container is a snapshot.** It can repair and verify itself, but it cannot fetch a newer version. Updates always come from the node.
+- **A container's `--check` compares against the payload it was given**, so it reports `ok` even when the repository has moved on. Fleet freshness is a node-side question; only a node-driven push changes the answer.
 
 ## Prerequisites
 - **Root Privileges**: Required for real installs (run with `sudo`). The script checks this at startup and exits if not root. `--dry-run` is exempt and can be run as a normal user, though some package-manager queries are more reliable as root.
@@ -201,6 +222,22 @@ A failure to write the cheatsheet is reported on stderr and returns exit status 
 ## Fleet Provisioning
 
 Two node-side scripts converge the Debian LXC fleet from a Proxmox node. Guests receive the payload over the existing hypervisor trust (`pct push` / `pct exec`), so they hold no git, no `gh`, no token, and no SSH key. The node is the credential.
+
+### `update-fleet.sh` (run on the node)
+
+The one command to remember. It pulls, rebuilds the payload, reports who is behind, and stops unless you tell it to change something.
+
+```bash
+./update-fleet.sh                 # pull + sync + check — changes nothing
+./update-fleet.sh --apply         # converge only the hosts that are behind
+./update-fleet.sh --apply --all   # every running container
+./update-fleet.sh --canary 224    # a single container, check only
+./update-fleet.sh --apply --canary 224
+```
+
+It ends with the fleet state in three buckets — `behind (drift)`, `failed/refused`, `skipped (stopped)` — and prints the exact command to converge. Exit `0` converged or nothing to do, `1` drift or failure, `2` usage or environment. `--with-hermes-gate`, `--exempt` and `--quiet` pass through to `fleet-apply.sh`.
+
+A `REFUSED` host is treated as a failure, not as "nothing to do": the installer also exits `2` for a payload older than itself, which is what a stale tarball looks like.
 
 ### `sync-provision.sh` (run on the node)
 

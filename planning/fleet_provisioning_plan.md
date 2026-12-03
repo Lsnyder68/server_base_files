@@ -106,6 +106,7 @@ host=<hostname>
 |---|---|---|
 | `planning/fleet_provisioning_plan.md` | server_base_files | this document |
 | `fleet-apply.sh` | server_base_files | node-side driver |
+| `update-fleet.sh` | server_base_files | pull + sync + check + optional apply; the day-to-day entry point |
 | `sync-provision.sh` | server_base_files | assemble payload on the node from pinned shas |
 | `tools/hermes-gate` | *(payload only)* | copied in at sync time; not vendored |
 
