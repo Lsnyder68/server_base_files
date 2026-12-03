@@ -1,7 +1,28 @@
-# Script Documentation: `install_base_apps.sh`
+# Documentation: `install_base_apps.sh` and fleet provisioning
 
 ## Overview
 This bash script is designed to automate the installation of a set of base applications on Linux systems. It supports systems using `apt` (Debian/Ubuntu), `apk` (Alpine), `dnf` (Fedora/RHEL), `pacman` (Arch Linux), and `zypper` (openSUSE). The script ensures necessary tools are available, handles installation errors gracefully, and provides a summary of actions taken.
+
+## Where to run this
+
+Three places, and they are not interchangeable.
+
+| where you are | command | what it does |
+|---|---|---|
+| **Proxmox node** | `./update-fleet.sh` | pull, rebuild the payload, report who is behind. **Start here.** |
+| **Proxmox node** | `./update-fleet.sh --apply` | converge the hosts that are behind |
+| **Proxmox node** | `./fleet-apply.sh --check` | raw drift report across running containers |
+| **Proxmox node** | `./sync-provision.sh` | rebuild the payload, nothing else |
+| **inside a container** | `/opt/provision/install_base_apps.sh --check` | verify or repair that one host |
+| **any Debian host, no node** | `bash install_base_apps.sh --yes` | standalone install |
+
+**The rule: provisioning runs on the node; the installer runs on the server.** `fleet-apply.sh` copies the payload into the container and executes it there, so the installer always runs locally on its own host — the node only moves it and watches the output.
+
+Three consequences worth knowing before you start:
+
+- **Guests hold no git, no `gh`, and no token.** Only the node clones the private repo. A container cannot update itself.
+- **`/opt/provision` in a container is a snapshot.** It can repair and verify itself, but it cannot fetch a newer version. Updates always come from the node.
+- **A container's `--check` compares against the payload it was given**, so it reports `ok` even when the repository has moved on. Fleet freshness is a node-side question; only a node-driven push changes the answer.
 
 ## Prerequisites
 - **Root Privileges**: Required for real installs (run with `sudo`). The script checks this at startup and exits if not root. `--dry-run` is exempt and can be run as a normal user, though some package-manager queries are more reliable as root.
@@ -42,6 +63,31 @@ cat /tmp/install_base_apps.out
 sudo bash install_base_apps.sh --dry-run
 ```
 Makes no changes: no installs, no `.bashrc` backup, no log file writes.
+
+### Converged-state check
+```bash
+sudo bash install_base_apps.sh --check
+```
+Reports drift for each managed item — payload stamp, base packages, `.bashrc`, `hermes-gate`, and whether the agent gate is closed — changes nothing, and exits `1` if the host is not converged. Unlike `--dry-run`, which narrates what it *would* do, `--check` answers "is this host in the desired state". It does not require root and does not touch the network, so it can be run across a fleet before any apply.
+
+### With the dormant agent gate
+```bash
+sudo bash install_base_apps.sh --yes --with-hermes-gate --exempt-source 192.168.0.60
+```
+Installs or refreshes `hermes-gate` from `./tools/hermes-gate` in this payload, then configures a **dormant** SSH gate. The gate stays closed until opened deliberately with `hermes-gate open`. This is opt-in: a plain run installs nothing gate-related and creates no `hermes-ro` account. `--exempt-source` is passed through to the gate's per-source penalty exemption.
+
+### Applied-version stamp
+```bash
+bash install_base_apps.sh --version
+```
+Prints `/etc/provision-version`, which every apply run writes at the end:
+
+```
+payload=<server_base_files sha>
+hermes_gate=<sha256 of the installed binary>
+applied=<ISO-8601 UTC>
+host=<hostname>
+```
 
 ## Workflow
 
@@ -112,6 +158,13 @@ sudo bash install_base_apps.sh [OPTIONS]
   -n, --dry-run          Show what would be done without changing the system
   -y, --yes              Apply the bundled .bashrc without prompting
       --ignore-failures  Exit 0 even if some installations fail
+      --check            Report drift per managed item, change nothing,
+                         exit 1 if not converged
+      --with-hermes-gate Install/refresh the dormant agent gate from
+                         ./tools/hermes-gate in this payload
+      --exempt-source IP sshd per-source penalty exemption
+                         (default 192.168.0.60)
+      --version          Print the applied provision stamp and exit
   -h, --help             Show help and exit
 ```
 Unknown options or stray arguments exit with status 2 instead of being ignored.
@@ -128,7 +181,8 @@ The script logs all actions to `/var/log/install_base_apps_YYYY-MM-DD.log`. This
 ### Exit Status
 - `0` — every step succeeded.
 - `1` — any installation or package-list update failed, or the `.bashrc` or cheatsheet step failed.
-- `2` — invalid arguments.
+- `2` — invalid arguments, or a refusal: the host is a Proxmox node, PBS, or Unraid, so fleet
+      provisioning declined to touch it. `--exempt-source` with no value also returns `2`.
 - `130` — interrupted (`INT`/`TERM`).
 
 `--ignore-failures` forces `0` when installations or the package-list update fail, but a `.bashrc` failure still returns `1`. A non-interactive run that skips `.bashrc` is a success and returns `0`.
@@ -164,6 +218,59 @@ less -R ~/command_cheatsheet.txt
 Set `NO_COLOR=1` when running the script to generate a plain-text version without escape codes. Usage examples are curated in the script rather than parsed from man pages, so the output is deterministic and works offline.
 
 A failure to write the cheatsheet is reported on stderr and returns exit status `1`; `--ignore-failures` does not mask it.
+
+## Fleet Provisioning
+
+Two node-side scripts converge the Debian LXC fleet from a Proxmox node. Guests receive the payload over the existing hypervisor trust (`pct push` / `pct exec`), so they hold no git, no `gh`, no token, and no SSH key. The node is the credential.
+
+### `update-fleet.sh` (run on the node)
+
+The one command to remember. It pulls, rebuilds the payload, reports who is behind, and stops unless you tell it to change something.
+
+```bash
+./update-fleet.sh                 # pull + sync + check — changes nothing
+./update-fleet.sh --apply         # converge only the hosts that are behind
+./update-fleet.sh --apply --all   # every running container
+./update-fleet.sh --canary 224    # a single container, check only
+./update-fleet.sh --apply --canary 224
+```
+
+It ends with the fleet state in three buckets — `behind (drift)`, `failed/refused`, `skipped (stopped)` — and prints the exact command to converge. Exit `0` converged or nothing to do, `1` drift or failure, `2` usage or environment. `--with-hermes-gate`, `--exempt` and `--quiet` pass through to `fleet-apply.sh`.
+
+A `REFUSED` host is treated as a failure, not as "nothing to do": the installer also exits `2` for a payload older than itself, which is what a stale tarball looks like.
+
+### `sync-provision.sh` (run on the node)
+
+Assembles a flat payload from pinned refs of `server_base_files` and `hermes-gate`, then writes `/root/provision-payload.tar.gz`. This is the only component in the fleet that talks to GitHub.
+
+```bash
+SBF_REF=v1.4.0 HG_REF=5b26428 ./sync-provision.sh
+```
+
+The payload is flat and *is* the directory the installer runs from, because the installer resolves `bashrc` and `tools/` relative to its own location. A separate payload path is deliberately not supported — it could disagree with that resolution.
+
+### `fleet-apply.sh` (run on the node)
+
+```bash
+./fleet-apply.sh --check                 # report drift, change nothing
+./fleet-apply.sh --apply                 # converge every running container
+./fleet-apply.sh --apply --canary 224    # one container first
+./fleet-apply.sh --apply --only 224,130
+./fleet-apply.sh --apply --with-hermes-gate --exempt 192.168.0.60
+./fleet-apply.sh --apply --quiet          # one line per host, no streaming
+```
+
+By default each container's output streams to the terminal as it runs, prefixed with `|`, and the same text is captured into the report when a host fails. `--quiet` suppresses the stream and prints one line per host. Set `REPORT_DIR` when `/root` is not writable.
+
+`--apply` passes `--yes` to the installer. Without it the installer sees no tty and silently skips `.bashrc`, producing a run that looks successful and changes nothing. A per-host report is written to `/root/provision-report-<timestamp>.txt`; stopped containers are reported as `SKIPPED`.
+
+### Refusals
+
+`guard_excluded()` refuses to run on a Proxmox node (`/etc/pve` or `pveversion`), Proxmox Backup Server (`proxmox-backup-server`), or Unraid (`/boot/config/plugins`), exiting `2` so a fleet loop can tell "skipped" from "failed". Appliance targets that cannot be detected this way — a router, a host on another VLAN — must be kept out of `--only` / `--canary` lists by hand.
+
+### Order of operations
+
+Run `--check` first to establish the baseline drift report, then `--apply --canary` on one host, then batches with a `--check` after each. See `planning/fleet_provisioning_plan.md` for the full rollout.
 
 ## Error Handling
 - **Network Check**: Probes HTTPS via `curl`, then `wget`, then `ping`, and finally Bash's `/dev/tcp`. The check is advisory: execution continues with a warning, and only aborts if the package-list update also fails.
